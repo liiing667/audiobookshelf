@@ -18,6 +18,9 @@ export default class LocalAudioPlayer extends EventEmitter {
     this.trackStartTime = 0
     this.playWhenReady = false
     this.defaultPlaybackRate = 1
+    this.hlsBaseTime = 0
+    this.globalDuration = 0
+    this.seekGeneration = 0
 
     this.playableMimeTypes = []
 
@@ -96,7 +99,9 @@ export default class LocalAudioPlayer extends EventEmitter {
     this.emit('error', error)
   }
   evtLoadedMetadata(data) {
-    if (!this.isHlsTranscode) {
+    if (this.isHlsTranscode) {
+      this.player.playbackRate = this.defaultPlaybackRate
+    } else {
       this.player.currentTime = this.trackStartTime
     }
 
@@ -141,18 +146,27 @@ export default class LocalAudioPlayer extends EventEmitter {
   setHlsStream() {
     this.trackStartTime = 0
     this.currentTrackIndex = 0
+    this.hlsBaseTime = Number(this.startTime) || 0
+    this.globalDuration = Number(this.audioTracks[0]?.duration) || 0
+    if (this.currentTrack) {
+      this.currentTrack.startOffset = this.hlsBaseTime
+    }
 
     // iOS does not support Media Elements but allows for HLS in the native audio player
     if (!Hls.isSupported()) {
       console.warn('HLS is not supported - fallback to using audio element')
       this.usingNativeplayer = true
       this.player.src = this.currentTrack.relativeContentUrl
-      this.player.currentTime = this.startTime
+      this.player.playbackRate = this.defaultPlaybackRate
+      this.player.currentTime = 0
       return
     }
 
     var hlsOptions = {
-      startPosition: this.startTime || -1,
+      startPosition: 0,
+      maxBufferLength: 20,
+      maxMaxBufferLength: 60,
+      backBufferLength: 10,
       fragLoadPolicy: {
         default: {
           maxTimeToFirstByteMs: 10000,
@@ -185,6 +199,7 @@ export default class LocalAudioPlayer extends EventEmitter {
 
       this.hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
         console.log('[HLS] Manifest Parsed')
+        this.player.playbackRate = this.defaultPlaybackRate
       })
 
       this.hlsInstance.on(Hls.Events.ERROR, (e, data) => {
@@ -231,10 +246,25 @@ export default class LocalAudioPlayer extends EventEmitter {
     this.hlsInstance = null
   }
 
-  async resetStream(startTime) {
+  async resetStream(startTime, playWhenReady = true) {
+    return this.reloadHlsAtTime(startTime, playWhenReady)
+  }
+
+  /**
+   * Reload the HLS generation whose media time zero is the confirmed global time.
+   * The caller waits for the server seek response before invoking this method.
+   */
+  async reloadHlsAtTime(time, playWhenReady = this.playWhenReady) {
+    const generation = ++this.seekGeneration
+    this.playWhenReady = playWhenReady
+    this.startTime = Math.max(0, Number(time) || 0)
+    this.hlsBaseTime = this.startTime
+    if (this.currentTrack) {
+      this.currentTrack.startOffset = this.hlsBaseTime
+    }
     this.destroyHlsInstance()
-    await new Promise((resolve) => setTimeout(resolve, 1000))
-    this.set(this.libraryItem, this.audioTracks, this.isHlsTranscode, startTime, true)
+    this.set(this.libraryItem, this.audioTracks, true, this.startTime, playWhenReady)
+    return generation
   }
 
   playPause() {
@@ -254,11 +284,18 @@ export default class LocalAudioPlayer extends EventEmitter {
   }
 
   getCurrentTime() {
+    if (!this.player) return 0
+    if (this.isHlsTranscode) {
+      return (this.hlsBaseTime || this.currentTrack.startOffset || 0) + this.player.currentTime
+    }
     var currentTrackOffset = this.currentTrack.startOffset || 0
-    return this.player ? currentTrackOffset + this.player.currentTime : 0
+    return currentTrackOffset + this.player.currentTime
   }
 
   getDuration() {
+    if (this.isHlsTranscode) {
+      return this.globalDuration || (this.hlsBaseTime || this.currentTrack.startOffset || 0) + (this.player?.duration || 0)
+    }
     if (!this.audioTracks.length) return 0
     var lastTrack = this.audioTracks[this.audioTracks.length - 1]
     return lastTrack.startOffset + lastTrack.duration
@@ -277,7 +314,12 @@ export default class LocalAudioPlayer extends EventEmitter {
 
     if (this.isHlsTranscode) {
       // Seeking HLS stream
-      var offsetTime = time - (this.currentTrack.startOffset || 0)
+      var baseTime = this.hlsBaseTime || this.currentTrack.startOffset || 0
+      var offsetTime = time - baseTime
+      if (offsetTime < 0) {
+        this.reloadHlsAtTime(time, playWhenReady)
+        return
+      }
       this.player.currentTime = Math.max(0, offsetTime)
     } else {
       // Seeking Direct play

@@ -237,6 +237,12 @@ class Server {
       process.exit(0)
     })
 
+    process.on('SIGTERM', async () => {
+      Logger.info('SIGTERM received. Shutting down...')
+      await this.stop()
+      process.exit(0)
+    })
+
     /**
      * @see https://nodejs.org/api/process.html#event-uncaughtexceptionmonitor
      */
@@ -552,7 +558,10 @@ class Server {
     Logger.info('=== Stopping Server ===')
     Watcher.close()
     Logger.info('[Server] Watcher Closed')
+    await this.playbackSessionManager.closeAllSessions()
+    Logger.info('[Server] Playback sessions closed')
     await SocketAuthority.close()
+    Logger.info('[Server] Socket Server Closed')
     Logger.info('[Server] Closing HTTP Server')
     await new Promise((resolve) => this.server.close(resolve))
     Logger.info('[Server] HTTP Server Closed')

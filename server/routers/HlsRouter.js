@@ -94,6 +94,9 @@ class HlsRouter {
       return res.sendStatus(404)
     }
 
+    // Each seek starts a fresh generation. Playlists and segments must not be reused
+    // from an intermediate cache after the server replaces a generation.
+    res.setHeader('Cache-Control', 'no-store')
     res.sendFile(fullFilePath)
   }
 }

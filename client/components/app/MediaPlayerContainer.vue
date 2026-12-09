@@ -462,7 +462,7 @@ export default {
       }
     },
     streamReset({ startTime, streamId }) {
-      this.playerHandler.resetStream(startTime, streamId)
+      this.playerHandler.resetStream(startTime, streamId, this.playerHandler.playerPlaying)
     },
     castSessionActive(isActive) {
       if (isActive && this.playerHandler.isPlayingLocalItem) {

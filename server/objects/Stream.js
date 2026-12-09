@@ -4,12 +4,9 @@ const Logger = require('../Logger')
 const SocketAuthority = require('../SocketAuthority')
 
 const fs = require('../libs/fsExtra')
-const Ffmpeg = require('../libs/fluentFfmpeg')
 
-const { secondsToTimestamp } = require('../utils/index')
-const { writeConcatFile } = require('../utils/ffmpegHelpers')
-const { AudioMimeType } = require('../utils/constants')
-const hlsPlaylistGenerator = require('../utils/generators/hlsPlaylistGenerator')
+const { buildHlsTranscodeArgs } = require('../utils/audioTranscodePlan')
+const { startFfmpeg, killProcess } = require('../utils/audioTranscodeProcess')
 const AudioTrack = require('./files/AudioTrack')
 
 class Stream extends EventEmitter {
@@ -31,6 +28,7 @@ class Stream extends EventEmitter {
     this.playlistPath = Path.join(this.streamPath, 'output.m3u8')
     this.finalPlaylistPath = Path.join(this.streamPath, 'final-output.m3u8')
     this.startTime = startTime
+    this.baseTime = Number(startTime) || 0
 
     this.ffmpeg = null
     this.loop = null
@@ -39,6 +37,19 @@ class Stream extends EventEmitter {
     this.isTranscodeComplete = false
     this.segmentsCreated = new Set()
     this.furthestSegmentCreated = 0
+    this.expectedNumSegments = 0
+
+    this.closed = false
+    this.closePromise = null
+    this.transcodeGeneration = 0
+    this.resetChain = Promise.resolve()
+    this.pendingSeekTime = null
+    this.firstSegmentPoll = null
+    this.playlistTimer = null
+    this.playlistUpdateChain = Promise.resolve()
+    this.firstSegmentReadyPromise = null
+    this.resolveFirstSegmentReady = null
+    this.stderrBuffer = ''
   }
 
   /**
@@ -69,17 +80,10 @@ class Stream extends EventEmitter {
     if (!this.tracks.length) return null
     return this.tracks[0].codec
   }
-  get mimeTypesToForceAAC() {
-    return [AudioMimeType.FLAC, AudioMimeType.OPUS, AudioMimeType.WMA, AudioMimeType.AIFF, AudioMimeType.WEBM, AudioMimeType.WEBMA, AudioMimeType.AWB, AudioMimeType.CAF]
-  }
-  get codecsToForceAAC() {
-    return ['alac', 'ac3', 'eac3', 'opus']
-  }
   get userToken() {
     return this.user.token
   }
   // Fmp4 does not work on iOS devices: https://github.com/advplyr/audiobookshelf-app/issues/85
-  //   Workaround: Force AAC transcode for FLAC
   get hlsSegmentType() {
     return 'mpegts'
   }
@@ -87,10 +91,10 @@ class Stream extends EventEmitter {
     return 'output-%d.ts'
   }
   get segmentStartNumber() {
-    if (!this.startTime) return 0
-    return Math.floor(Math.max(this.startTime - this.maxSeekBackTime, 0) / this.segmentLength)
+    return 0
   }
   get numSegments() {
+    if (this.expectedNumSegments > 0) return this.expectedNumSegments
     var numSegs = Math.floor(this.totalDuration / this.segmentLength)
     if (this.totalDuration - numSegs * this.segmentLength > 0) {
       numSegs++
@@ -99,12 +103,6 @@ class Stream extends EventEmitter {
   }
   get clientPlaylistUri() {
     return `/hls/${this.id}/output.m3u8`
-  }
-  get isAACEncodable() {
-    return ['mp4', 'm4a', 'm4b'].includes(this.tracksAudioFileType)
-  }
-  get transcodeForceAAC() {
-    return !!this.transcodeOptions.forceAAC
   }
 
   toJSON() {
@@ -117,37 +115,38 @@ class Stream extends EventEmitter {
       playlistPath: this.playlistPath,
       clientPlaylistUri: this.clientPlaylistUri,
       startTime: this.startTime,
+      baseTime: this.baseTime,
       segmentStartNumber: this.segmentStartNumber,
       isTranscodeComplete: this.isTranscodeComplete
     }
   }
 
+  /**
+   * Missing fragments are normal while a new generation is starting. HLS.js retries
+   * them. Explicit bookmark and chapter positioning goes through requestSeek.
+   */
   async checkSegmentNumberRequest(segNum) {
-    const segStartTime = segNum * this.segmentLength
-    if (this.segmentStartNumber > segNum) {
-      Logger.warn(`[STREAM] Segment #${segNum} Request is before starting segment number #${this.segmentStartNumber} - Reset Transcode`)
-      await this.reset(segStartTime - this.segmentLength * 5)
-      return segStartTime
-    } else if (this.isTranscodeComplete) {
-      return false
-    }
-
-    if (this.furthestSegmentCreated) {
-      const distanceFromFurthestSegment = segNum - this.furthestSegmentCreated
-      if (distanceFromFurthestSegment > 10) {
-        Logger.info(`Segment #${segNum} requested is ${distanceFromFurthestSegment} segments from latest (${secondsToTimestamp(segStartTime)}) - Reset Transcode`)
-        await this.reset(segStartTime - this.segmentLength * 5)
-        return segStartTime
-      }
-    }
-
+    Logger.debug(`[STREAM] Segment #${segNum} requested while resetting=${this.isResetting} complete=${this.isTranscodeComplete}`)
     return false
   }
 
   async generatePlaylist() {
     await fs.ensureDir(this.streamPath)
-    await hlsPlaylistGenerator(this.playlistPath, 'output', this.totalDuration, this.segmentLength, this.hlsSegmentType)
+    await this.writeBootstrapPlaylist()
     return this.clientPlaylistUri
+  }
+
+  async writeBootstrapPlaylist() {
+    const bootstrapPlaylist = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      `#EXT-X-TARGETDURATION:${this.segmentLength}`,
+      '#EXT-X-MEDIA-SEQUENCE:0',
+      '#EXT-X-ALLOW-CACHE:NO',
+      '#EXT-X-PLAYLIST-TYPE:EVENT',
+      ''
+    ].join('\n')
+    await fs.writeFile(this.playlistPath, bootstrapPlaylist)
   }
 
   async checkFiles() {
@@ -159,7 +158,7 @@ class Stream extends EventEmitter {
           var basename = Path.basename(file, extname)
           var num_part = basename.split('-')[1]
           var part_num = Number(num_part)
-          this.segmentsCreated.add(part_num)
+          if (Number.isFinite(part_num)) this.segmentsCreated.add(part_num)
         }
       })
 
@@ -202,7 +201,7 @@ class Stream extends EventEmitter {
 
       var perc = ((this.segmentsCreated.size * 100) / this.numSegments).toFixed(2) + '%'
       Logger.info('[STREAM-CHECK] Check Files', this.segmentsCreated.size, 'of', this.numSegments, perc, `Furthest Segment: ${this.furthestSegmentCreated}`)
-      // Logger.debug('[STREAM-CHECK] Chunks', chunks.join(', '))
+      await this.updateClientPlaylist()
 
       this.clientEmit('stream_progress', {
         stream: this.id,
@@ -232,185 +231,351 @@ class Stream extends EventEmitter {
   }
 
   async start() {
-    Logger.info(`[STREAM] START STREAM - Num Segments: ${this.numSegments}`)
+    return this.startTranscode()
+  }
 
-    /** @type {import('../libs/fluentFfmpeg/index').FfmpegCommand} */
-    this.ffmpeg = Ffmpeg()
-    this.furthestSegmentCreated = 0
-
-    const adjustedStartTime = Math.max(this.startTime - this.maxSeekBackTime, 0)
-    const trackStartTime = await writeConcatFile(this.tracks, this.concatFilesPath, adjustedStartTime)
-    if (trackStartTime == null) {
-      // Close stream show error
-      this.ffmpeg = null
-      this.close('Failed to write stream concat file')
+  async removeGeneratedArtifacts() {
+    let entries = []
+    try {
+      entries = await fs.readdir(this.streamPath)
+    } catch {
       return
     }
 
-    this.ffmpeg.addInput(this.concatFilesPath)
-    // seek_timestamp : https://ffmpeg.org/ffmpeg.html
-    // the argument to the -ss option is considered an actual timestamp, and is not offset by the start time of the file
-    //   fixes https://github.com/advplyr/audiobookshelf/issues/116
-    this.ffmpeg.inputOption('-seek_timestamp 1')
-    this.ffmpeg.inputFormat('concat')
-    this.ffmpeg.inputOption('-safe 0')
+    await Promise.all(
+      entries.map(async (name) => {
+        const isSegment = /^output-\d+\.ts$/.test(name)
+        const isPlaylist = ['output.m3u8', 'output.m3u8.tmp', 'final-output.m3u8', 'files.txt'].includes(name)
+        if (!isSegment && !isPlaylist) return
+        await fs.remove(Path.join(this.streamPath, name)).catch((error) => {
+          Logger.warn(`[STREAM] Failed to remove generated file "${name}"`, error.message)
+        })
+      })
+    )
+  }
 
-    if (adjustedStartTime > 0) {
-      const shiftedStartTime = adjustedStartTime - trackStartTime
-      // Issues using exact fractional seconds i.e. 29.49814 - changing to 29.5s
-      var startTimeS = Math.round(shiftedStartTime * 10) / 10 + 's'
-      Logger.info(`[STREAM] Starting Stream at startTime ${secondsToTimestamp(adjustedStartTime)} (User startTime ${secondsToTimestamp(this.startTime)}) and Segment #${this.segmentStartNumber}`)
-      this.ffmpeg.inputOption(`-ss ${startTimeS}`)
+  handleFfmpegStderr(line) {
+    this.stderrBuffer = (this.stderrBuffer + String(line)).slice(-20000)
+    String(line)
+      .split(/[\r\n]+/)
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .forEach((entry) => Logger.info(`[FFMPEG] ${entry}`))
+  }
 
-      this.ffmpeg.inputOption('-noaccurate_seek')
+  stopFirstSegmentWatch() {
+    if (this.firstSegmentPoll) {
+      clearInterval(this.firstSegmentPoll)
+      this.firstSegmentPoll = null
+    }
+  }
+
+  stopPlaylistUpdater() {
+    if (this.playlistTimer) {
+      clearInterval(this.playlistTimer)
+      this.playlistTimer = null
+    }
+  }
+
+  startPlaylistUpdater(generation) {
+    this.stopPlaylistUpdater()
+    this.playlistTimer = setInterval(() => {
+      this.updateClientPlaylist(generation).catch((error) => {
+        Logger.debug(`[STREAM] Playlist update failed: ${error.message}`)
+      })
+    }, 500)
+    this.playlistTimer.unref?.()
+  }
+
+  /**
+   * The client reads output.m3u8. FFmpeg writes its own final-output.m3u8 because
+   * its playlist timing depends on the build and muxer. The server publishes the
+   * contiguous segment set as soon as files exist.
+   */
+  updateClientPlaylist(generation = this.transcodeGeneration) {
+    const update = this.playlistUpdateChain.then(() => this.writeClientPlaylist(generation))
+    this.playlistUpdateChain = update.catch(() => {})
+    return update
+  }
+
+  async writeClientPlaylist(generation = this.transcodeGeneration) {
+    if (this.closed || generation !== this.transcodeGeneration) return 0
+
+    let entries = []
+    try {
+      entries = await fs.readdir(this.streamPath)
+    } catch {
+      return 0
     }
 
-    const logLevel = process.env.NODE_ENV === 'production' ? 'error' : 'warning'
+    const segments = entries
+      .map((name) => {
+        const match = name.match(/^output-(\d+)\.ts$/)
+        return match ? Number(match[1]) : null
+      })
+      .filter((segmentNumber) => Number.isFinite(segmentNumber))
+      .sort((a, b) => a - b)
 
-    let audioCodec = 'copy'
-    if (this.transcodeForceAAC || this.mimeTypesToForceAAC.includes(this.tracksMimeType) || this.codecsToForceAAC.includes(this.tracksCodec)) {
-      Logger.debug(`[Stream] Forcing AAC for tracks with mime type ${this.tracksMimeType} and codec ${this.tracksCodec}`)
-      audioCodec = 'aac'
+    const isComplete = this.isTranscodeComplete && generation === this.transcodeGeneration
+    if (!segments.length) return 0
+    // The highest-numbered segment can still be open for writing. Publish only
+    // finalized segments while active; completion publishes the final segment.
+    const publishedSegments = isComplete ? segments : segments.slice(0, -1)
+    const lines = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      `#EXT-X-TARGETDURATION:${this.segmentLength}`,
+      '#EXT-X-MEDIA-SEQUENCE:0',
+      '#EXT-X-ALLOW-CACHE:NO',
+      `#EXT-X-PLAYLIST-TYPE:${isComplete ? 'VOD' : 'EVENT'}`
+    ]
+
+    for (const segmentNumber of publishedSegments) {
+      lines.push(`#EXTINF:${this.segmentLength},`)
+      lines.push(`output-${segmentNumber}.ts`)
     }
+    if (isComplete) lines.push('#EXT-X-ENDLIST')
 
-    const codecOptions = [`-loglevel ${logLevel}`, '-map 0:a']
+    const playlistTempPath = Path.join(this.streamPath, 'output.m3u8.tmp')
+    await fs.writeFile(playlistTempPath, `${lines.join('\n')}\n`)
+    await fs.move(playlistTempPath, this.playlistPath, { overwrite: true })
+    return publishedSegments.length
+  }
 
-    if (['ac3', 'eac3'].includes(this.tracksCodec) && this.tracks.length > 0 && this.tracks[0].bitRate && this.tracks[0].channels) {
-      // In case for ac3/eac3 it needs to be passed the bitrate and channels to avoid ffmpeg errors
-      codecOptions.push(`-c:a ${audioCodec}`, `-b:a ${this.tracks[0].bitRate}`, `-ac ${this.tracks[0].channels}`)
-    } else {
-      codecOptions.push(`-c:a ${audioCodec}`)
-    }
+  watchFirstSegment(generation) {
+    this.stopFirstSegmentWatch()
+    const startedAt = Date.now()
 
-    this.ffmpeg.addOption(codecOptions)
-    const hlsOptions = ['-f hls', '-copyts', '-avoid_negative_ts make_non_negative', '-max_delay 5000000', '-max_muxing_queue_size 2048', `-hls_time 6`, `-hls_segment_type ${this.hlsSegmentType}`, `-start_number ${this.segmentStartNumber}`, '-hls_playlist_type vod', '-hls_list_size 0', '-hls_allow_cache 0']
-    this.ffmpeg.addOption(hlsOptions)
-    if (this.hlsSegmentType === 'fmp4') {
-      this.ffmpeg.addOption('-strict -2')
-      var fmp4InitFilename = Path.join(this.streamPath, 'init.mp4')
-      // var fmp4InitFilename = 'init.mp4'
-      this.ffmpeg.addOption('-hls_fmp4_init_filename', fmp4InitFilename)
-    }
-    var segmentFilename = Path.join(this.streamPath, this.segmentBasename)
-    this.ffmpeg.addOption('-hls_segment_filename', segmentFilename)
-    this.ffmpeg.output(this.finalPlaylistPath)
-
-    this.ffmpeg.on('start', (command) => {
-      Logger.info('[INFO] FFMPEG transcoding started with command: ' + command)
-      Logger.info('')
-      if (this.isResetting) {
-        // AAC encode is much slower
-        const clearIsResettingTime = this.transcodeForceAAC ? 3000 : 500
-        setTimeout(() => {
-          Logger.info('[STREAM] Clearing isResetting')
-          this.isResetting = false
-          this.startLoop()
-        }, clearIsResettingTime)
-      } else {
-        this.startLoop()
+    this.firstSegmentPoll = setInterval(async () => {
+      if (this.closed || generation !== this.transcodeGeneration) {
+        this.stopFirstSegmentWatch()
+        return
       }
-    })
 
-    this.ffmpeg.on('stderr', (stdErrline) => {
-      Logger.info(stdErrline)
-    })
-
-    this.ffmpeg.on('error', (err, stdout, stderr) => {
-      if (err.message && err.message.includes('SIGKILL')) {
-        // This is an intentional SIGKILL
-        Logger.info('[FFMPEG] Transcode Killed')
-        this.ffmpeg = null
-        clearInterval(this.loop)
-      } else {
-        Logger.error('Ffmpeg Err', '"' + err.message + '"')
-
-        // Temporary workaround for https://github.com/advplyr/audiobookshelf/issues/172 and https://github.com/advplyr/audiobookshelf/issues/2157
-        const aacErrorMsg = 'ffmpeg exited with code 1'
-        const errorMessageSuggestsReEncode = err.message?.startsWith(aacErrorMsg) && !err.message?.includes('No such file or directory')
-        if (audioCodec === 'copy' && this.isAACEncodable && errorMessageSuggestsReEncode) {
-          Logger.info(`[Stream] Re-attempting stream with AAC encode`)
-          this.transcodeOptions.forceAAC = true
-          this.reset(this.startTime)
-        } else {
-          // Close stream show error
-          this.close(err.message)
+      try {
+        const entries = await fs.readdir(this.streamPath)
+        const hasSegment = entries.some((name) => /^output-\d+\.ts$/.test(name))
+        if (hasSegment) {
+          const publishedCount = await this.updateClientPlaylist(generation)
+          if (publishedCount > 0) {
+            this.stopFirstSegmentWatch()
+            const ready = { ready: true, time: this.startTime, baseTime: this.baseTime, generation }
+            this.clientEmit('stream_seek_ready', ready)
+            this.resolveFirstSegmentReady?.(ready)
+          } else if (Date.now() - startedAt > 3000) {
+            this.stopFirstSegmentWatch()
+            this.resolveFirstSegmentReady?.({ ready: false, reason: 'first finalized segment timeout', generation })
+          }
+        } else if (Date.now() - startedAt > 3000) {
+          this.stopFirstSegmentWatch()
+          this.resolveFirstSegmentReady?.({ ready: false, reason: 'first segment timeout', generation })
         }
+      } catch (error) {
+        Logger.debug(`[STREAM] First segment watch failed: ${error.message}`)
       }
+    }, 100)
+    this.firstSegmentPoll.unref?.()
+  }
+
+  attachProcessEvents(child, generation) {
+    child.on('error', (error) => {
+      if (this.ffmpeg === child) this.ffmpeg = null
+      if (this.closed || this.isResetting || generation !== this.transcodeGeneration) return
+      Logger.error('[FFMPEG] Process error', error)
+      this.close(error.message)
     })
 
-    this.ffmpeg.on('end', (stdout, stderr) => {
-      Logger.info('[FFMPEG] Transcoding ended')
-      // For very small fast load
-      if (!this.isClientInitialized) {
-        this.isClientInitialized = true
-
-        Logger.info(`[STREAM] ${this.id} notifying client that stream is ready`)
-        this.clientEmit('stream_open', this.toJSON())
-      }
-      this.isTranscodeComplete = true
-      this.ffmpeg = null
+    child.on('exit', (code, signal) => {
+      if (this.ffmpeg === child) this.ffmpeg = null
+      this.stopFirstSegmentWatch()
+      this.stopPlaylistUpdater()
       clearInterval(this.loop)
+
+      if (this.closed || this.isResetting || generation !== this.transcodeGeneration) return
+
+      if (code === 0) {
+        Logger.info('[FFMPEG] Transcoding ended')
+        if (!this.isClientInitialized) {
+          this.isClientInitialized = true
+          Logger.info(`[STREAM] ${this.id} notifying client that stream is ready`)
+          this.clientEmit('stream_open', this.toJSON())
+        }
+        this.isTranscodeComplete = true
+        this.updateClientPlaylist(generation).catch((error) => {
+          Logger.debug(`[STREAM] Final playlist update failed: ${error.message}`)
+        })
+        this.clientEmit('stream_ready')
+        this.resolveFirstSegmentReady?.({ ready: true, complete: true, generation })
+      } else {
+        const detail = this.stderrBuffer.slice(-2000)
+        const message = `ffmpeg exited with code ${code} signal ${signal}${detail ? `\n${detail}` : ''}`
+        Logger.error(`[FFMPEG] Transcode failed: ${message}`)
+        this.close(message)
+      }
+    })
+  }
+
+  async startTranscode() {
+    if (this.closed) return
+
+    const generation = ++this.transcodeGeneration
+    this.stopFirstSegmentWatch()
+    this.stderrBuffer = ''
+    this.isTranscodeComplete = false
+    this.segmentsCreated.clear()
+    this.furthestSegmentCreated = 0
+    this.expectedNumSegments = 0
+    this.firstSegmentReadyPromise = new Promise((resolve) => {
+      this.resolveFirstSegmentReady = resolve
     })
 
-    this.ffmpeg.run()
+    try {
+      await fs.ensureDir(this.streamPath)
+      await this.removeGeneratedArtifacts()
+      await this.writeBootstrapPlaylist()
+
+      const logLevel = process.env.NODE_ENV === 'production' ? 'error' : 'warning'
+      const command = buildHlsTranscodeArgs({
+        tracks: this.tracks,
+        startTime: this.startTime,
+        segmentLength: this.segmentLength,
+        playlistPath: this.finalPlaylistPath,
+        segmentFilename: Path.join(this.streamPath, this.segmentBasename),
+        logLevel
+      })
+
+      this.baseTime = command.plan.baseTime
+      this.expectedNumSegments = command.plan.expectedSegmentCount
+      Logger.info(
+        `[STREAM] START NORMALIZED TRANSCODE ${this.id} generation=${generation} start=${this.startTime} base=${this.baseTime} ` +
+          `tracks=${command.plan.includedTracks.length} segments≈${this.expectedNumSegments}`
+      )
+      Logger.debug(`[STREAM] FFMPEG ARGS: ${command.args.join(' ')}`)
+
+      const { child } = startFfmpeg(command.args, {
+        onStderr: (line) => this.handleFfmpegStderr(line)
+      })
+      this.ffmpeg = child
+      this.attachProcessEvents(child, generation)
+      this.startLoop()
+      this.startPlaylistUpdater(generation)
+      this.watchFirstSegment(generation)
+
+      await new Promise((resolve, reject) => {
+        child.once('spawn', resolve)
+        child.once('error', reject)
+      })
+    } catch (error) {
+      Logger.error(`[STREAM] Failed to start transcode ${this.id}`, error)
+      await this.close(error.message || 'Failed to start transcode')
+    }
+  }
+
+  async stopCurrentProcess() {
+    this.stopFirstSegmentWatch()
+    this.stopPlaylistUpdater()
+    const child = this.ffmpeg
+    if (!child) return
+    this.ffmpeg = null
+    await killProcess(child, 'SIGKILL', 1000)
+  }
+
+  /**
+   * Serialize restarts and always use the latest requested time. A seek arriving
+   * while a restart is in progress is stored and applied by the next restart.
+   */
+  reset(time) {
+    const target = Math.max(0, Number.isFinite(Number(time)) ? Number(time) : 0)
+    this.pendingSeekTime = target
+    this.resetChain = this.resetChain.catch(() => {}).then(() => this.runReset(this.pendingSeekTime ?? target))
+    return this.resetChain
+  }
+
+  async runReset(time) {
+    if (this.closed) return
+    this.isResetting = true
+    try {
+      this.startTime = Math.max(0, Number(time) || 0)
+      await this.stopCurrentProcess()
+      await this.startTranscode()
+    } catch (error) {
+      Logger.error(`[STREAM] Reset failed for ${this.id}`, error)
+      await this.close(error.message)
+    } finally {
+      this.isResetting = false
+    }
+  }
+
+  async requestSeek(time) {
+    const target = Math.max(0, Number.isFinite(Number(time)) ? Number(time) : 0)
+    this.pendingSeekTime = target
+    await this.reset(target)
+
+    const readyPromise = this.firstSegmentReadyPromise || Promise.resolve({ ready: false })
+    let timeoutTimer = null
+    const timeoutPromise = new Promise((resolve) => {
+      timeoutTimer = setTimeout(() => resolve({ ready: false, reason: 'first segment timeout' }), 3000)
+    })
+    const ready = await Promise.race([readyPromise, timeoutPromise])
+    clearTimeout(timeoutTimer)
+
+    return {
+      ok: Boolean(ready?.ready),
+      time: this.startTime,
+      baseTime: this.baseTime,
+      ready
+    }
   }
 
   async close(errorMessage = null) {
+    if (this.closePromise) return this.closePromise
+
+    this.closed = true
     clearInterval(this.loop)
+    this.stopFirstSegmentWatch()
+    this.stopPlaylistUpdater()
 
-    Logger.info('Closing Stream', this.id)
-    if (this.ffmpeg) {
-      this.ffmpeg.kill('SIGKILL')
-    }
+    this.closePromise = (async () => {
+      const child = this.ffmpeg
+      if (child) {
+        this.ffmpeg = null
+        await killProcess(child, 'SIGKILL', 1000)
+      }
 
-    await fs
-      .remove(this.streamPath)
-      .then(() => {
-        Logger.info('Deleted session data', this.streamPath)
-      })
-      .catch((err) => {
-        Logger.error('Failed to delete session data', err)
-      })
+      await fs
+        .remove(this.streamPath)
+        .then(() => {
+          Logger.info('Deleted session data', this.streamPath)
+        })
+        .catch((err) => {
+          Logger.error('Failed to delete session data', err)
+        })
 
-    if (errorMessage) this.clientEmit('stream_error', { id: this.id, error: (errorMessage || '').trim() })
-    else this.clientEmit('stream_closed', this.id)
+      if (errorMessage) {
+        this.clientEmit('stream_error', { id: this.id, error: (errorMessage || '').trim() })
+      } else {
+        this.clientEmit('stream_closed', this.id)
+      }
 
-    this.emit('closed')
+      this.emit('closed')
+    })()
+
+    return this.closePromise
   }
 
   cancelTranscode() {
-    clearInterval(this.loop)
-    if (this.ffmpeg) {
-      this.ffmpeg.kill('SIGKILL')
-    }
+    this.stopCurrentProcess().catch((error) => {
+      Logger.error(`[STREAM] Cancel transcode failed for ${this.id}`, error)
+    })
   }
 
   async waitCancelTranscode() {
     for (let i = 0; i < 20; i++) {
       if (!this.ffmpeg) return true
-      await new Promise((resolve) => setTimeout(resolve, 500))
+      await new Promise((resolve) => setTimeout(resolve, 50))
     }
     Logger.error('[STREAM] Transcode never closed...')
     return false
-  }
-
-  async reset(time) {
-    if (this.isResetting) {
-      return Logger.info(`[STREAM] Stream ${this.id} already resetting`)
-    }
-    time = Math.max(0, time)
-    this.isResetting = true
-
-    if (this.ffmpeg) {
-      this.cancelTranscode()
-      await this.waitCancelTranscode()
-    }
-
-    this.isTranscodeComplete = false
-    this.startTime = time
-    // this.clientCurrentTime = this.startTime
-    Logger.info(`Stream Reset New Start Time ${secondsToTimestamp(this.startTime)}`)
-    this.start()
   }
 
   clientEmit(evtName, data) {
@@ -418,8 +583,8 @@ class Stream extends EventEmitter {
   }
 
   getAudioTrack() {
-    var newAudioTrack = new AudioTrack()
-    newAudioTrack.setFromStream(this.mediaTitle, this.totalDuration, this.clientPlaylistUri)
+    const newAudioTrack = new AudioTrack()
+    newAudioTrack.setFromStream(this.mediaTitle, this.totalDuration, this.clientPlaylistUri, this.startTime)
     return newAudioTrack
   }
 }

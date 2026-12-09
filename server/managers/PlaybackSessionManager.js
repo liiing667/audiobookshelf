@@ -332,6 +332,12 @@ class PlaybackSessionManager {
         userStartTime = Number.parseFloat(userProgress.currentTime) || 0
       }
     }
+
+    const requestedStartTime = Number(options?.startTime)
+    if (options?.startTime !== null && options?.startTime !== undefined && Number.isFinite(requestedStartTime) && requestedStartTime >= 0) {
+      userStartTime = requestedStartTime
+    }
+
     const newPlaybackSession = new PlaybackSession()
     newPlaybackSession.setData(libraryItem, user.id, mediaPlayer, deviceInfo, userStartTime, episodeId)
 
@@ -453,6 +459,16 @@ class PlaybackSessionManager {
     }
     this.sessions = this.sessions.filter((s) => s.id !== sessionId)
     Logger.debug(`[PlaybackSessionManager] Removed session "${sessionId}"`)
+  }
+
+  /**
+   * Stop every open session and its conversion process during server shutdown.
+   */
+  async closeAllSessions() {
+    const sessionIds = this.sessions.map((session) => session.id)
+    for (const sessionId of sessionIds) {
+      await this.removeSession(sessionId)
+    }
   }
 
   /**

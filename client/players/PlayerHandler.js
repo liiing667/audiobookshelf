@@ -21,6 +21,7 @@ export default class PlayerHandler {
     this.failedProgressSyncs = 0
     this.lastSyncTime = 0
     this.listeningTimeSinceSync = 0
+    this.hlsSeekRequestId = 0
 
     this.playInterval = null
   }
@@ -192,6 +193,9 @@ export default class PlayerHandler {
       forceTranscode,
       forceDirectPlay: this.isCasting // TODO: add transcode support for chromecast
     }
+    if (this.startTimeOverride !== undefined) {
+      payload.startTime = this.startTimeOverride
+    }
 
     const path = this.episodeId ? `/api/items/${this.libraryItem.id}/play/${this.episodeId}` : `/api/items/${this.libraryItem.id}/play`
     const session = await this.ctx.$axios.$post(path, payload).catch((error) => {
@@ -255,11 +259,45 @@ export default class PlayerHandler {
     this.stopPlayInterval()
   }
 
-  resetStream(startTime, streamId) {
+  resetStream(startTime, streamId, playWhenReady = this.playerPlaying) {
     if (this.isHlsTranscode && this.currentSessionId === streamId) {
-      this.player.resetStream(startTime)
+      this.player.resetStream(startTime, playWhenReady)
     } else {
       console.warn('resetStream mismatch streamId', this.currentSessionId, streamId)
+    }
+  }
+
+  async requestHlsSeek(time) {
+    const requestId = ++this.hlsSeekRequestId
+    const playWhenReady = this.playerPlaying
+    this.playerStateChange('LOADING')
+
+    try {
+      const response = await this.ctx.$axios.$post(
+        `/api/session/${this.currentSessionId}/seek`,
+        {
+          time,
+          paused: !playWhenReady,
+          playbackRate: this.initialPlaybackRate
+        },
+        { timeout: 4000 }
+      )
+
+      if (requestId !== this.hlsSeekRequestId || !this.player || !this.isHlsTranscode) return
+      const confirmedTime = Number(response?.time)
+      const targetTime = Number.isFinite(confirmedTime) ? confirmedTime : time
+
+      if (typeof this.player.reloadHlsAtTime === 'function') {
+        await this.player.reloadHlsAtTime(targetTime, playWhenReady)
+      } else {
+        this.player.seek(targetTime, playWhenReady)
+      }
+    } catch (error) {
+      console.error('Failed to confirm HLS seek with server', error)
+      if (requestId === this.hlsSeekRequestId && this.player) {
+        this.player.seek(time, playWhenReady)
+        this.ctx.playerLoading = false
+      }
     }
   }
 
@@ -290,12 +328,9 @@ export default class PlayerHandler {
     let syncData = null
     if (this.player) {
       const listeningTimeToAdd = Math.max(0, Math.floor(this.listeningTimeSinceSync))
-      // When opening player and quickly closing dont save progress
-      if (listeningTimeToAdd > 20) {
-        syncData = {
-          timeListened: listeningTimeToAdd,
-          currentTime: this.getCurrentTime()
-        }
+      syncData = {
+        timeListened: listeningTimeToAdd,
+        currentTime: this.getCurrentTime()
       }
     }
     this.listeningTimeSinceSync = 0
@@ -385,8 +420,13 @@ export default class PlayerHandler {
 
   seek(time, shouldSync = true) {
     if (!this.player) return
-    this.player.seek(time, this.playerPlaying)
     this.ctx.setCurrentTime(time)
+
+    if (this.isHlsTranscode && this.currentSessionId) {
+      this.requestHlsSeek(time)
+    } else {
+      this.player.seek(time, this.playerPlaying)
+    }
 
     // Update progress if paused
     if (!this.playerPlaying && shouldSync) {

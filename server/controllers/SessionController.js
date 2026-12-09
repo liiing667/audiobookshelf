@@ -182,6 +182,46 @@ class SessionController {
   }
 
   /**
+   * POST: /api/session/:id/seek
+   *
+   * Request a confirmed position for an open transcoded session. The Stream serializes
+   * repeated requests and applies the latest target. Direct-play sessions keep using
+   * per-track browser seeking and only update the session coordinate.
+   *
+   * @this {import('../routers/ApiRouter')}
+   *
+   * @param {RequestWithUser} req
+   * @param {Response} res
+   */
+  async seek(req, res) {
+    const session = req.playbackSession
+    const time = Number(req.body?.time)
+
+    if (!Number.isFinite(time) || time < 0) {
+      return res.status(400).json({ error: 'Invalid seek time' })
+    }
+
+    if (session.playMethod !== PlayMethod.TRANSCODE || !session.stream) {
+      session.currentTime = time
+      return res.json({ ok: true, time, baseTime: time, direct: true })
+    }
+
+    try {
+      const result = await session.stream.requestSeek(time)
+      session.currentTime = result.time
+      await this.playbackSessionManager.syncSession(req.user, session, {
+        currentTime: result.time,
+        timeListened: 0,
+        duration: session.duration || 0
+      })
+      res.json(result)
+    } catch (error) {
+      Logger.error(`[SessionController] Seek failed for session "${session.id}"`, error)
+      res.status(500).json({ error: error.message || 'Seek failed' })
+    }
+  }
+
+  /**
    * DELETE: /api/session/:id
    *
    * @this {import('../routers/ApiRouter')}

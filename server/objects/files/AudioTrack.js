@@ -35,9 +35,9 @@ class AudioTrack {
     this.metadata = audioFile.metadata.clone()
   }
 
-  setFromStream(title, duration, contentUrl) {
+  setFromStream(title, duration, contentUrl, startOffset = 0) {
     this.index = 1
-    this.startOffset = 0
+    this.startOffset = Number.isFinite(Number(startOffset)) ? Number(startOffset) : 0
     this.duration = duration
     this.title = title
     this.contentUrl = contentUrl
