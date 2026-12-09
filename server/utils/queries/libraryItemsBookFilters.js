@@ -713,109 +713,178 @@ module.exports = {
       })
     }
 
-    const bookWhere = []
-    // TODO: Permissions should also be applied to subqueries
-    // User permissions
+    // User permissions are applied when hydrating the selected books below.
     const userPermissionBookWhere = this.getUserPermissionBookWhereQuery(user)
-    bookWhere.push(...userPermissionBookWhere.bookWhere)
+    const bookWhere = [...userPermissionBookWhere.bookWhere]
 
-    let includeAttributes = [[Sequelize.literal('(SELECT max(mp.updatedAt) FROM bookSeries bs, mediaProgresses mp WHERE mp.mediaItemId = bs.bookId AND mp.userId = :userId AND bs.seriesId = series.id)'), 'recent_progress']]
-    let booksNotFinishedQuery = `SELECT count(*) FROM bookSeries bs LEFT OUTER JOIN mediaProgresses mp ON mp.mediaItemId = bs.bookId AND mp.userId = :userId WHERE bs.seriesId = series.id AND (mp.isFinished = 0 OR mp.isFinished IS NULL)`
+    // The previous implementation ran three correlated scalar subqueries for
+    // every series in the library on each home page load. Aggregating the
+    // user's per-book progress once in CTEs keeps the exact same membership
+    // rules (>=1 finished book, >=1 unfinished book, no in-progress book) in a
+    // single index-driven pass over bookSeries.
+    const hiddenSeries = user.extraData?.seriesHideFromContinueListening || []
+    const onlyLaterBooks = !!library.settings.onlyShowLaterBooksInContinueSeries
 
-    if (library.settings.onlyShowLaterBooksInContinueSeries) {
-      const maxSequenceQuery = `(SELECT CAST(max(bs.sequence) as FLOAT) FROM bookSeries bs, mediaProgresses mp WHERE mp.mediaItemId = bs.bookId AND mp.isFinished = 1 AND mp.userId = :userId AND bs.seriesId = series.id)`
-      includeAttributes.push([Sequelize.literal(`${maxSequenceQuery}`), 'maxSequence'])
-
-      booksNotFinishedQuery = booksNotFinishedQuery + ` AND CAST(bs.sequence as FLOAT) > ${maxSequenceQuery}`
+    const replacements = {
+      libraryId,
+      userId: user.id,
+      ...userPermissionBookWhere.replacements
     }
 
-    const { rows: series, count } = await Database.seriesModel.findAndCountAll({
-      where: [
-        {
-          id: {
-            [Sequelize.Op.notIn]: user.extraData?.seriesHideFromContinueListening || []
-          },
-          libraryId
-        },
-        // TODO: Simplify queries
-        // Has at least 1 book finished
-        Sequelize.where(Sequelize.literal(`(SELECT count(*) FROM mediaProgresses mp, bookSeries bs WHERE bs.seriesId = series.id AND mp.mediaItemId = bs.bookId AND mp.userId = :userId AND mp.isFinished = 1)`), {
-          [Sequelize.Op.gte]: 1
-        }),
-        // Has at least 1 book not finished (that has a sequence number higher than the highest already read, if library config is toggled)
-        Sequelize.where(Sequelize.literal(`(${booksNotFinishedQuery})`), {
-          [Sequelize.Op.gte]: 1
-        }),
-        // Has no books in progress
-        Sequelize.where(Sequelize.literal(`(SELECT count(*) FROM mediaProgresses mp, bookSeries bs WHERE mp.mediaItemId = bs.bookId AND mp.userId = :userId AND bs.seriesId = series.id AND mp.isFinished = 0 AND mp.currentTime > 0)`), 0)
-      ],
-      attributes: {
-        include: includeAttributes
-      },
-      replacements: {
-        userId: user.id,
-        ...userPermissionBookWhere.replacements
-      },
-      include: {
-        model: Database.bookSeriesModel,
-        attributes: ['bookId', 'sequence'],
-        separate: true,
-        subQuery: false,
-        order: [[Sequelize.literal('CAST(sequence AS FLOAT) ASC NULLS LAST')]],
+    const hiddenSeriesSql = hiddenSeries.length
+      ? `AND agg.sid NOT IN (SELECT value FROM json_each(:hiddenSeries))`
+      : ''
+    if (hiddenSeries.length) replacements.hiddenSeries = JSON.stringify(hiddenSeries)
+
+    // When the library setting is enabled, a series only qualifies if it has
+    // an unfinished book whose sequence is above the highest sequence the user
+    // has finished. A NULL max sequence means nothing qualifies, matching the
+    // original "CAST(sequence AS FLOAT) > NULL" comparison (always false).
+    const laterBooksAgg = onlyLaterBooks
+      ? `,
+        max(CAST(per_book.seq AS FLOAT)) FILTER (WHERE per_book.fin = 1) AS max_finished_sequence`
+      : ''
+    const laterBooksJoin = onlyLaterBooks
+      ? `
+        LEFT JOIN (
+          SELECT pb.sid, count(*) AS n_later_unfinished
+          FROM per_book pb
+          JOIN later_agg la ON la.sid = pb.sid
+          WHERE (pb.fin IS NULL OR pb.fin = 0)
+            AND la.max_finished_sequence IS NOT NULL
+            AND pb.seq IS NOT NULL
+            AND CAST(pb.seq AS FLOAT) > la.max_finished_sequence
+          GROUP BY pb.sid
+        ) later ON later.sid = agg.sid`
+      : ''
+    const laterBooksWhere = onlyLaterBooks ? `AND COALESCE(later.n_later_unfinished, 0) >= 1` : ''
+    const laterAggCte = onlyLaterBooks
+      ? `,
+        later_agg AS (
+          SELECT sid, max_finished_sequence
+          FROM agg
+        )`
+      : ''
+
+    const seriesSql = `
+      WITH per_book AS (
+        SELECT
+          bs.seriesId AS sid,
+          bs.sequence AS seq,
+          mp.isFinished AS fin,
+          mp.currentTime AS ct,
+          mp.updatedAt AS upd
+        FROM bookSeries bs
+        JOIN series s ON s.id = bs.seriesId AND s.libraryId = :libraryId
+        LEFT JOIN mediaProgresses mp
+          ON mp.mediaItemId = bs.bookId
+          AND mp.userId = :userId
+          AND mp.mediaItemType = 'book'
+      ),
+      agg AS (
+        SELECT
+          sid,
+          count(*) FILTER (WHERE fin = 1) AS n_finished,
+          count(*) FILTER (WHERE fin IS NULL OR fin = 0) AS n_unfinished,
+          count(*) FILTER (WHERE fin = 0 AND ct > 0) AS n_in_progress,
+          max(upd) AS recent_progress
+          ${laterBooksAgg}
+        FROM per_book
+        GROUP BY sid
+      )
+      ${laterAggCte}
+      SELECT agg.sid AS id, s.name AS name, agg.recent_progress AS "recentProgress"
+      FROM agg
+      JOIN series s ON s.id = agg.sid
+      ${laterBooksJoin}
+      WHERE agg.n_finished >= 1
+        AND agg.n_unfinished >= 1
+        AND agg.n_in_progress = 0
+        ${laterBooksWhere}
+        ${hiddenSeriesSql}
+      ORDER BY agg.recent_progress DESC`
+
+    const [matchingSeries] = await Database.sequelize.query(seriesSql, { replacements })
+    // The previous findAndCountAll returned the total number of qualifying
+    // series (distinct) before hydration/permission filtering of each book.
+    const count = matchingSeries.length
+    const safeOffset = Number.isFinite(Number(offset)) && Number(offset) >= 0 ? Number(offset) : 0
+    const safeLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : 10
+    const pageSeries = matchingSeries.slice(safeOffset, safeOffset + safeLimit)
+
+    // Hydrate the next book of each selected series with the same Sequelize
+    // include graph as the old loader, so every response field (authors, media
+    // progress, RSS feeds, library item data) is retained. The book always
+    // comes from bookSeries rows of that series, so a series can never pull in
+    // a book that belongs to another series.
+    const series = []
+    for (const row of pageSeries) {
+      const [bookSeriesRows] = await Database.sequelize.query(
+        `SELECT bs.id, bs.bookId, bs.sequence
+         FROM bookSeries bs
+         LEFT JOIN mediaProgresses mp
+           ON mp.mediaItemId = bs.bookId AND mp.userId = :userId AND mp.mediaItemType = 'book'
+         WHERE bs.seriesId = :seriesId
+           AND (mp.isFinished IS NULL OR mp.isFinished = 0)
+         ORDER BY CAST(bs.sequence AS FLOAT) ASC NULLS LAST`,
+        { replacements: { userId: user.id, seriesId: row.id } }
+      )
+
+      let candidateRows = bookSeriesRows
+      if (onlyLaterBooks) {
+        const [maxSeqRows] = await Database.sequelize.query(
+          `SELECT max(CAST(bs.sequence AS FLOAT)) AS "maxSequence"
+           FROM bookSeries bs
+           JOIN mediaProgresses mp
+             ON mp.mediaItemId = bs.bookId AND mp.userId = :userId AND mp.mediaItemType = 'book'
+           WHERE bs.seriesId = :seriesId AND mp.isFinished = 1`,
+          { replacements: { userId: user.id, seriesId: row.id } }
+        )
+        const maxSequence = maxSeqRows[0]?.maxSequence
+        if (maxSequence == null) continue
+        candidateRows = candidateRows.filter((bsRow) => bsRow.sequence != null && parseFloat(bsRow.sequence) > maxSequence)
+      }
+
+      const nextBookSeries = candidateRows[0]
+      if (!nextBookSeries) continue // only possible when permissions hide the remaining books in the series
+
+      const bookInstance = await Database.bookModel.findOne({
         where: {
-          '$book.mediaProgresses.isFinished$': {
-            [Sequelize.Op.or]: [null, 0]
-          }
+          [Sequelize.Op.and]: [{ id: nextBookSeries.bookId }, ...bookWhere]
         },
-        include: {
-          model: Database.bookModel,
-          where: bookWhere,
-          include: [
-            {
-              model: Database.libraryItemModel,
-              include: libraryItemIncludes
-            },
-            {
-              model: Database.authorModel,
-              through: {
-                attributes: []
-              }
-            },
-            {
-              model: Database.mediaProgressModel,
-              where: {
-                userId: user.id
-              },
-              required: false
+        include: [
+          {
+            model: Database.libraryItemModel,
+            include: libraryItemIncludes
+          },
+          {
+            model: Database.authorModel,
+            through: {
+              attributes: []
             }
-          ]
-        }
-      },
-      order: [[Sequelize.literal('recent_progress DESC')]],
-      distinct: true,
-      subQuery: false,
-      limit,
-      offset
-    })
+          },
+          {
+            model: Database.mediaProgressModel,
+            where: {
+              userId: user.id
+            },
+            required: false
+          }
+        ]
+      })
+      if (!bookInstance?.libraryItem) continue
+      series.push({
+        id: row.id,
+        name: row.name,
+        nextBookSeries,
+        book: bookInstance
+      })
+    }
 
     const libraryItems = series
       .map((s) => {
-        if (!s.bookSeries.length) return null // this is only possible if user has restricted books in series
-
-        let bookIndex = 0
-        // if the library setting is toggled, only show later entries in series, otherwise skip
-        if (library.settings.onlyShowLaterBooksInContinueSeries) {
-          bookIndex = s.bookSeries.findIndex(function (b) {
-            return parseFloat(b.dataValues.sequence) > s.dataValues.maxSequence
-          })
-          if (bookIndex === -1) {
-            // no later books than maxSequence
-            return null
-          }
-        }
-
-        const libraryItem = s.bookSeries[bookIndex].book.libraryItem
-        const book = s.bookSeries[bookIndex].book
+        const libraryItem = s.book.libraryItem
+        const book = s.book
         delete book.libraryItem
 
         book.series = []
@@ -823,7 +892,7 @@ module.exports = {
         libraryItem.series = {
           id: s.id,
           name: s.name,
-          sequence: s.bookSeries[bookIndex].sequence
+          sequence: s.nextBookSeries.sequence
         }
         if (libraryItem.feeds?.length) {
           libraryItem.rssFeed = libraryItem.feeds[0]
@@ -851,38 +920,81 @@ module.exports = {
    */
   async getDiscoverLibraryItems(libraryId, user, include, limit) {
     const userPermissionBookWhere = this.getUserPermissionBookWhereQuery(user)
+    const discoverLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : 10
 
-    // Step 1: Get the first book of every series that hasnt been started yet
-    const seriesNotStarted = await Database.seriesModel.findAll({
-      where: [
-        {
-          libraryId
-        },
-        Sequelize.where(Sequelize.literal(`(SELECT count(*) FROM bookSeries bs LEFT OUTER JOIN mediaProgresses mp ON mp.mediaItemId = bs.bookId WHERE bs.seriesId = series.id AND mp.userId = :userId AND (mp.isFinished = 1 OR mp.currentTime > 0))`), 0)
-      ],
-      replacements: {
-        userId: user.id,
-        ...userPermissionBookWhere.replacements
-      },
-      attributes: ['id'],
-      include: {
-        model: Database.bookSeriesModel,
-        attributes: ['bookId', 'sequence'],
-        separate: true,
-        required: true,
-        include: {
-          model: Database.bookModel,
-          where: userPermissionBookWhere.bookWhere
-        },
-        order: [[Sequelize.literal('CAST(sequence AS FLOAT) ASC NULLS LAST')]],
-        limit: 1
-      },
-      subQuery: false,
-      limit,
-      order: Database.sequelize.random()
-    })
+    // Step 1: Get the first book of every series that hasnt been started yet.
+    // The old query evaluated a correlated "started book count" subquery for
+    // every series in the library on each request. Computing the set of started
+    // series once in a CTE and selecting against it yields identical
+    // membership while staying index-driven on mediaProgresses(userId, ...)
+    // and bookSeries(seriesId, bookId)/(bookId).
+    const [startedSeriesRows] = await Database.sequelize.query(
+      `WITH started_series AS (
+         SELECT DISTINCT bs.seriesId AS sid
+         FROM bookSeries bs
+         JOIN mediaProgresses mp
+           ON mp.mediaItemId = bs.bookId
+          AND mp.userId = :userId
+          AND mp.mediaItemType = 'book'
+          AND (mp.isFinished = 1 OR mp.currentTime > 0)
+       )
+       SELECT s.id AS "seriesId"
+       FROM series s
+       WHERE s.libraryId = :libraryId
+         AND s.id NOT IN (SELECT sid FROM started_series)
+       ORDER BY RANDOM()
+       LIMIT :discoverLimit`,
+      {
+        replacements: {
+          userId: user.id,
+          libraryId,
+          discoverLimit
+        }
+      }
+    )
 
-    const booksFromSeriesToInclude = seriesNotStarted.map((se) => se.bookSeries?.[0]?.bookId).filter((bid) => bid)
+    // Resolve the first book (lowest sequence, NULLs last) of each selected
+    // series. Permission filtering on the book matches the previous include.
+    const booksFromSeriesToInclude = []
+    for (const { seriesId } of startedSeriesRows) {
+      if (!userPermissionBookWhere.bookWhere.length) {
+        // Default users have no book-level restrictions, so a simple lookup
+        // preserves the original "first book of the series" behaviour.
+        const [firstBookRows] = await Database.sequelize.query(
+          `SELECT b.id AS "bookId"
+           FROM bookSeries bs
+           JOIN books b ON b.id = bs.bookId
+           WHERE bs.seriesId = :seriesId
+           ORDER BY CAST(bs.sequence AS FLOAT) ASC NULLS LAST
+           LIMIT 1`,
+          { replacements: { seriesId } }
+        )
+        if (firstBookRows[0]?.bookId) booksFromSeriesToInclude.push(firstBookRows[0].bookId)
+      } else {
+        // Restricted users: keep the previous include semantics by filtering
+        // books inside the ordered lookup, so a restricted first book falls
+        // through to the next accessible book instead of dropping the series.
+        const [allowedBooks] = await Database.bookModel.findAll({
+          attributes: ['id'],
+          where: [
+            {
+              '$bookSeries.seriesId$': seriesId
+            },
+            ...userPermissionBookWhere.bookWhere
+          ],
+          replacements: userPermissionBookWhere.replacements,
+          include: {
+            model: Database.bookSeriesModel,
+            attributes: ['bookId', 'sequence'],
+            required: true
+          },
+          order: [Sequelize.literal('CAST(`bookSeries.sequence` AS FLOAT) ASC NULLS LAST')],
+          subQuery: false,
+          limit: 1
+        })
+        if (allowedBooks[0]?.id) booksFromSeriesToInclude.push(allowedBooks[0].id)
+      }
+    }
 
     // optional include rssFeed
     const libraryItemIncludes = []

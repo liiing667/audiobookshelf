@@ -50,6 +50,10 @@ class BookSeries extends Model {
             fields: ['seriesId']
           },
           {
+            name: 'book_series_book_id',
+            fields: ['bookId']
+          },
+          {
             name: 'book_series_series_book',
             fields: ['seriesId', 'bookId']
           }

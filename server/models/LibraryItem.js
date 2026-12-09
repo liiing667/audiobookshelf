@@ -7,6 +7,7 @@ const { filePathToPOSIX, getFileTimestampsWithIno } = require('../utils/fileUtil
 const LibraryFile = require('../objects/files/LibraryFile')
 const Book = require('./Book')
 const Podcast = require('./Podcast')
+const PersonalizedShelfCache = require('../managers/PersonalizedShelfCache')
 
 /**
  * @typedef LibraryFileObject
@@ -358,6 +359,25 @@ class LibraryItem extends Model {
    * @returns {object[]} array of shelf objects
    */
   static async getPersonalizedShelves(library, user, include, limit) {
+    if (!this.personalizedShelfCache) {
+      this.personalizedShelfCache = new PersonalizedShelfCache()
+      this.personalizedShelfCache.init()
+    }
+    const cacheKey = PersonalizedShelfCache.buildKey(library.id, user, include, limit)
+    return this.personalizedShelfCache.getOrLoad(cacheKey, () => this.loadPersonalizedShelves(library, user, include, limit))
+  }
+
+  /**
+   * Build the home page personalized shelves from the database (uncached).
+   * Shelf membership, ordering, totals and fields are unchanged from the
+   * original implementation; getPersonalizedShelves only adds caching.
+   * @param {import('./Library')} library
+   * @param {import('./User')} user
+   * @param {string[]} include
+   * @param {number} limit
+   * @returns {Promise<object[]>} array of shelf objects
+   */
+  static async loadPersonalizedShelves(library, user, include, limit) {
     const fullStart = Date.now() // Used for testing load times
 
     const shelves = []

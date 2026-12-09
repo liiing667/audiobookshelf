@@ -257,6 +257,15 @@ class BackupManager {
     // Reset api cache, set hooks again
     await apiCacheManager.reset()
 
+    // Reset the personalized shelf cache and re-register hooks on the
+    // reconnected sequelize instance
+    const personalizedShelfCache = Database.libraryItemModel.personalizedShelfCache
+    if (personalizedShelfCache) {
+      personalizedShelfCache.reset()
+      personalizedShelfCache.initialized = false
+      personalizedShelfCache.init()
+    }
+
     // Clear metadata cache
     await CacheManager.purgeAll()
 
