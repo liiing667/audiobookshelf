@@ -3,7 +3,6 @@ const Path = require('path')
 const ssrfFilter = require('ssrf-req-filter')
 const exec = require('child_process').exec
 const fs = require('../libs/fsExtra')
-const rra = require('../libs/recursiveReaddirAsync')
 const Logger = require('../Logger')
 const { AudioMimeType } = require('./constants')
 
@@ -203,73 +202,87 @@ module.exports.recurseFiles = async (path, relPathToReplace = null) => {
     relPathToReplace = path
   }
 
-  const options = {
-    mode: rra.LIST,
-    recursive: true,
-    stats: false,
-    ignoreFolders: true,
-    extensions: true,
-    deep: true,
-    realPath: true,
-    normalizePath: false
-  }
-  let list = await rra.list(path, options)
-  if (list.error) {
-    Logger.error('[fileUtils] Recurse files error', list.error)
-    return []
-  }
+  const rootPath = path
+  const relativePath = relPathToReplace
+  const list = []
 
-  const directoriesToIgnore = []
+  /**
+   * Walk a directory without following symbolic links. Symlinks are skipped so
+   * that a link back into the library cannot recursively expand to duplicate
+   * files or loop forever.
+   * @param {string} dirPath
+   * @param {number} deep
+   */
+  const walk = async (dirPath, deep) => {
+    let entries
+    try {
+      entries = await fs.readdir(dirPath, { withFileTypes: true })
+    } catch (error) {
+      Logger.error(`[fileUtils] Recurse files error reading "${dirPath}"`, error)
+      return
+    }
 
-  list = list
-    .filter((item) => {
-      if (item.error) {
-        Logger.error(`[fileUtils] Recurse files file "${item.fullname}" has error`, item.error)
-        return false
+    const hasIgnoreFile = entries.some((entry) => (typeof entry === 'string' ? entry : entry.name) === '.ignore')
+    const ignoreDir = hasIgnoreFile && dirPath !== rootPath
+
+    for (const entry of entries) {
+      const name = typeof entry === 'string' ? entry : entry.name
+      const fullname = filePathToPOSIX(Path.posix.join(dirPath, name))
+      const relpath = fullname.slice(relativePath.length)
+
+      let isSymlink = typeof entry.isSymbolicLink === 'function' && entry.isSymbolicLink()
+      let isDirectory = typeof entry.isDirectory === 'function' && entry.isDirectory()
+      let isFile = typeof entry.isFile === 'function' && entry.isFile()
+
+      // Some filesystems return DT_UNKNOWN for directory entries. Resolve the
+      // type with lstat so symlinks are still identified correctly.
+      if (!isSymlink && !isDirectory && !isFile) {
+        try {
+          const stats = await fs.lstat(fullname)
+          isSymlink = stats.isSymbolicLink()
+          isDirectory = stats.isDirectory()
+          isFile = stats.isFile()
+        } catch (error) {
+          Logger.error(`[fileUtils] Recurse files error reading "${fullname}"`, error)
+          continue
+        }
       }
 
-      item.fullname = filePathToPOSIX(item.fullname)
-      item.path = filePathToPOSIX(item.path)
-      const relpath = item.fullname.replace(relPathToReplace, '')
-      let reldirname = Path.dirname(relpath)
-      if (reldirname === '.') reldirname = ''
-      const dirname = Path.dirname(item.fullname)
+      if (isSymlink) {
+        Logger.debug(`[fileUtils] Skipping symbolic link - "${relpath}"`)
+        continue
+      }
 
-      // Directory has a file named ".ignore" flag directory and ignore
-      if (item.name === '.ignore' && reldirname && reldirname !== '.' && !directoriesToIgnore.includes(dirname)) {
-        Logger.debug(`[fileUtils] .ignore found - ignoring directory "${reldirname}"`)
-        directoriesToIgnore.push(dirname)
-        return false
+      if (ignoreDir) {
+        Logger.debug(`[fileUtils] Ignoring path in dir with .ignore "${fullname}"`)
+        continue
       }
 
       // Check for ignored extensions or directories
       const shouldIgnore = this.shouldIgnoreFile(relpath)
       if (shouldIgnore) {
         Logger.debug(`[fileUtils] Ignoring ${shouldIgnore} - "${relpath}"`)
-        return false
+        continue
       }
 
-      return true
-    })
-    .filter((item) => {
-      // Filter out items in ignore directories
-      if (directoriesToIgnore.some((dir) => item.fullname.startsWith(dir + '/'))) {
-        Logger.debug(`[fileUtils] Ignoring path in dir with .ignore "${item.fullname}"`)
-        return false
+      if (isDirectory) {
+        await walk(fullname, deep + 1)
+      } else if (isFile) {
+        let reldirpath = Path.posix.dirname(relpath)
+        if (reldirpath === '.') reldirpath = ''
+        list.push({
+          name,
+          path: relpath,
+          reldirpath,
+          fullpath: fullname,
+          extension: Path.extname(name).toLowerCase(),
+          deep
+        })
       }
-      return true
-    })
-    .map((item) => {
-      var isInRoot = item.path + '/' === relPathToReplace
-      return {
-        name: item.name,
-        path: item.fullname.replace(relPathToReplace, ''),
-        reldirpath: isInRoot ? '' : item.path.replace(relPathToReplace, ''),
-        fullpath: item.fullname,
-        extension: item.extension,
-        deep: item.deep
-      }
-    })
+    }
+  }
+
+  await walk(path, 0)
 
   // Sort from least deep to most
   list.sort((a, b) => a.deep - b.deep)

@@ -3,6 +3,8 @@ const expect = chai.expect
 const sinon = require('sinon')
 const fileUtils = require('../../../server/utils/fileUtils')
 const fs = require('fs')
+const os = require('os')
+const Path = require('path')
 const Logger = require('../../../server/Logger')
 
 describe('fileUtils', () => {
@@ -40,7 +42,7 @@ describe('fileUtils', () => {
   })
 
   describe('recurseFiles', () => {
-    let readdirStub, realpathStub, statStub
+    let readdirStub, realpathStub, statStub, lstatStub
 
     beforeEach(() => {
       global.isWin = process.platform === 'win32'
@@ -65,7 +67,8 @@ describe('fileUtils', () => {
 
       // Stub fs.readdir
       readdirStub = sinon.stub(fs, 'readdir')
-      readdirStub.callsFake((path, callback) => {
+      readdirStub.callsFake((path, options, callback) => {
+        if (typeof options === 'function') callback = options
         const contents = mockDirContents.get(path)
         if (contents) {
           callback(null, contents)
@@ -90,6 +93,18 @@ describe('fileUtils', () => {
           callback(null, stats)
         } else {
           callback(new Error(`ENOENT: no such file or directory, stat '${normalizedPath}'`))
+        }
+      })
+
+      // Stub fs.lstat (directory entries from readdir are strings in this mock)
+      lstatStub = sinon.stub(fs, 'lstat')
+      lstatStub.callsFake((path, callback) => {
+        const normalizedPath = fileUtils.filePathToPOSIX(path).replace(/\/$/, '')
+        const stats = mockStats.get(normalizedPath)
+        if (stats) {
+          callback(null, { ...stats, isSymbolicLink: () => false, isFile: () => !stats.isDirectory() })
+        } else {
+          callback(new Error(`ENOENT: no such file or directory, lstat '${normalizedPath}'`))
         }
       })
 
@@ -188,6 +203,37 @@ describe('fileUtils', () => {
       expect(fileUtils.isStrictSubPath('\\\\?\\C:\\lib\\Author', 'C:\\lib\\Author')).to.equal(false)
       expect(fileUtils.isStrictSubPath('\\\\?\\C:\\lib\\Author', 'C:\\lib\\Author\\Book')).to.equal(true)
       expect(fileUtils.isStrictSubPath('\\\\server\\share\\lib', '\\\\?\\UNC\\server\\share\\lib\\Author')).to.equal(true)
+    })
+  })
+
+  describe('recurseFiles with symbolic links', () => {
+    let tempDir
+
+    beforeEach(async () => {
+      global.isWin = process.platform === 'win32'
+      tempDir = await fs.promises.mkdtemp(Path.join(os.tmpdir(), 'abs-recurse-files-'))
+      sinon.stub(Logger, 'debug')
+    })
+
+    afterEach(async () => {
+      sinon.restore()
+      await fs.promises.rm(tempDir, { recursive: true, force: true })
+    })
+
+    it('does not follow a directory link back into the library root', async function () {
+      if (global.isWin) this.skip()
+
+      const libraryDir = Path.join(tempDir, 'library')
+      const bookDir = Path.join(libraryDir, 'Book')
+      await fs.promises.mkdir(bookDir, { recursive: true })
+      await fs.promises.writeFile(Path.join(bookDir, 'audio.mp3'), '')
+      await fs.promises.symlink(libraryDir, Path.join(libraryDir, 'library-link'), 'dir')
+      await fs.promises.symlink(libraryDir, Path.join(bookDir, 'book-link'), 'dir')
+
+      const files = await fileUtils.recurseFiles(libraryDir)
+
+      expect(files).to.have.lengthOf(1)
+      expect(files[0].path).to.equal('Book/audio.mp3')
     })
   })
 })
