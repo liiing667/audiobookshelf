@@ -81,6 +81,7 @@ class AudioMetadataMangaer {
     const libraryItemDir = libraryItem.isFile ? Path.dirname(libraryItem.path) : libraryItem.path
     const taskData = {
       libraryItemId: libraryItem.id,
+      libraryId: libraryItem.libraryId,
       libraryItemDir,
       userId,
       audioFiles: audioFiles.map((af) => ({
@@ -274,10 +275,11 @@ class AudioMetadataMangaer {
     if (this.tasksRunning.length < this.MAX_CONCURRENT_TASKS && this.tasksQueued.length) {
       Logger.info(`[AudioMetadataManager] Task finished and dequeueing next task. ${this.tasksQueued.length} tasks queued.`)
       const nextTask = this.tasksQueued.shift()
-      SocketAuthority.emitter('metadata_embed_queue_update', {
+      SocketAuthority.libraryEmitter('metadata_embed_queue_update', {
         libraryItemId: nextTask.data.libraryItemId,
+        libraryId: nextTask.data.libraryId,
         queued: false
-      })
+      }, nextTask.data.libraryId)
       this.runMetadataEmbed(nextTask)
     } else if (this.tasksRunning.length > 0) {
       Logger.debug(`[AudioMetadataManager] Task finished but not dequeueing. Currently running ${this.tasksRunning.length} tasks. ${this.tasksQueued.length} tasks queued.`)

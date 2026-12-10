@@ -405,10 +405,10 @@ class ApiRouter {
 
     await Database.libraryItemModel.removeById(libraryItemId)
 
-    SocketAuthority.emitter('item_removed', {
+    SocketAuthority.libraryEmitter('item_removed', {
       id: libraryItemId,
       libraryId
-    })
+    }, libraryId)
   }
 
   /**

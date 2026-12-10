@@ -15,13 +15,31 @@ class TaskManager {
   }
 
   /**
+   * Emit a task update. Library-specific tasks carry libraryId in task.data and
+   * are delivered only to users with access to that library; system-wide tasks
+   * retain the historical broadcast behavior.
+   *
+   * @param {string} evt
+   * @param {Task} task
+   */
+  emitTaskEvent(evt, task) {
+    const payload = task.toJSON()
+    const libraryId = task.data?.libraryId
+    if (libraryId) {
+      SocketAuthority.libraryEmitter(evt, payload, libraryId)
+    } else {
+      SocketAuthority.emitter(evt, payload)
+    }
+  }
+
+  /**
    * Add task and emit socket task_started event
    *
    * @param {Task} task
    */
   addTask(task) {
     this.tasks.push(task)
-    SocketAuthority.emitter('task_started', task.toJSON())
+    this.emitTaskEvent('task_started', task)
   }
 
   /**
@@ -32,7 +50,7 @@ class TaskManager {
   taskFinished(task) {
     if (this.tasks.some((t) => t.id === task.id)) {
       this.tasks = this.tasks.filter((t) => t.id !== task.id)
-      SocketAuthority.emitter('task_finished', task.toJSON())
+      this.emitTaskEvent('task_finished', task)
     }
   }
 
@@ -64,7 +82,7 @@ class TaskManager {
     const task = new Task()
     task.setData(action, titleString, descriptionString, false)
     task.setFailed(errorMessageString)
-    SocketAuthority.emitter('task_started', task.toJSON())
+    this.emitTaskEvent('task_started', task)
     return task
   }
 }

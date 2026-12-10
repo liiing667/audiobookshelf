@@ -1,9 +1,24 @@
 const SocketIO = require('socket.io')
+// Library-scoped socket event filtering.
 const Logger = require('./Logger')
 const Database = require('./Database')
 const TokenManager = require('./auth/TokenManager')
 const CoverSearchManager = require('./managers/CoverSearchManager')
 const { LogLevel } = require('./utils/constants')
+
+/**
+ * Socket events whose payload is owned by exactly one library. All author and
+ * series payloads include libraryId, including the compact removal payloads.
+ */
+const LIBRARY_SCOPED_EVENTS = new Set([
+  'author_added',
+  'author_updated',
+  'author_removed',
+  'authors_num_books_updated',
+  'series_added',
+  'series_updated',
+  'series_removed'
+])
 
 /**
  * @typedef SocketClient
@@ -55,11 +70,33 @@ class SocketAuthority {
    * @param {Function} [filter] optional filter function to only send event to specific users
    */
   emitter(evt, data, filter = null) {
+    // Keep library-owned author/series events scoped even if a caller still
+    // uses the historical broad emitter. Fail closed when ownership is absent.
+    if (LIBRARY_SCOPED_EVENTS.has(evt)) {
+      if (data?.libraryId) return this.libraryEmitter(evt, data, data.libraryId)
+      Logger.warn(`[SocketAuthority] Refusing to emit library-scoped event "${evt}" without a libraryId`)
+      return
+    }
+
     for (const socketId in this.clients) {
       if (this.clients[socketId].user) {
         if (filter && !filter(this.clients[socketId].user)) continue
 
         this.clients[socketId].socket.emit(evt, data)
+      }
+    }
+  }
+
+  libraryEmitter(evt, data, libraryId = data?.libraryId) {
+    if (!libraryId) {
+      Logger.warn(`[SocketAuthority] Refusing to emit library-scoped event "${evt}" without a libraryId`)
+      return
+    }
+
+    for (const socketId in this.clients) {
+      const client = this.clients[socketId]
+      if (client.user?.checkCanAccessLibrary(libraryId)) {
+        client.socket.emit(evt, data)
       }
     }
   }

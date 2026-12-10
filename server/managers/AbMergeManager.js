@@ -65,6 +65,7 @@ class AbMergeManager {
     const libraryItemDir = libraryItem.isFile ? Path.dirname(libraryItem.path) : libraryItem.path
     const taskData = {
       libraryItemId: libraryItem.id,
+      libraryId: libraryItem.libraryId,
       libraryItemDir,
       userId,
       originalTrackPaths: libraryItem.media.includedAudioFiles.map((t) => t.metadata.path),
