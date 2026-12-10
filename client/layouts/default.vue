@@ -27,6 +27,8 @@
 </template>
 
 <script>
+import { mergePodcastEpisodeEvent } from '@/utils/podcastSync'
+
 export default {
   middleware: 'authenticated',
   data() {
@@ -221,6 +223,28 @@ export default {
       }
       this.$eventBus.$emit(`${libraryItem.id}_updated`, libraryItem)
       this.$store.commit('libraries/updateFilterDataWithItem', libraryItem)
+    },
+    podcastEpisodeAdded(payload) {
+      const selectedLibraryItem = this.$store.state.selectedLibraryItem
+      const mergedSelectedItem = mergePodcastEpisodeEvent(selectedLibraryItem, payload)
+      if (mergedSelectedItem && mergedSelectedItem !== selectedLibraryItem) {
+        this.$store.commit('setSelectedLibraryItem', mergedSelectedItem)
+        if (this.$store.state.globals.selectedEpisode) {
+          const selectedEpisode = mergedSelectedItem.media?.episodes?.find(
+            (episode) => episode.id === this.$store.state.globals.selectedEpisode.id
+          )
+          if (selectedEpisode) {
+            this.$store.commit('globals/setSelectedEpisode', selectedEpisode)
+          }
+        }
+        this.$eventBus.$emit(`${mergedSelectedItem.id}_updated`, mergedSelectedItem)
+      }
+
+      const streamLibraryItem = this.$store.state.streamLibraryItem
+      const mergedStreamItem = mergePodcastEpisodeEvent(streamLibraryItem, payload)
+      if (mergedStreamItem && mergedStreamItem !== streamLibraryItem) {
+        this.$store.commit('updateStreamLibraryItem', mergedStreamItem)
+      }
     },
     libraryItemRemoved(item) {
       if (this.$route.name.startsWith('item')) {
@@ -434,6 +458,7 @@ export default {
       this.socket.on('item_removed', this.libraryItemRemoved)
       this.socket.on('items_updated', this.libraryItemsUpdated)
       this.socket.on('items_added', this.libraryItemsAdded)
+      this.socket.on('episode_added', this.podcastEpisodeAdded)
 
       // User Listeners
       this.socket.on('user_updated', this.userUpdated)

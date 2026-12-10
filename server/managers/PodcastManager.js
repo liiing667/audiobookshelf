@@ -21,6 +21,7 @@ const NotificationManager = require('../managers/NotificationManager')
 const LibraryFile = require('../objects/files/LibraryFile')
 const PodcastEpisodeDownload = require('../objects/PodcastEpisodeDownload')
 const AudioFile = require('../objects/files/AudioFile')
+const podcastEpisodeSync = require('../utils/podcastEpisodeSync')
 
 class PodcastManager {
   constructor() {
@@ -37,7 +38,7 @@ class PodcastManager {
     return this.downloadQueue.filter((d) => d.libraryItemId === libraryItemId)
   }
 
-  clearDownloadQueue(libraryItemId = null) {
+  clearDownloadQueue(libraryItemId = null, libraryItem = null) {
     if (!this.downloadQueue.length) return
 
     if (!libraryItemId) {
@@ -47,7 +48,11 @@ class PodcastManager {
       var itemDownloads = this.getEpisodeDownloadsInQueue(libraryItemId)
       Logger.info(`[PodcastManager] Clearing downloads in queue for item "${libraryItemId}" (${itemDownloads.length})`)
       this.downloadQueue = this.downloadQueue.filter((d) => d.libraryItemId !== libraryItemId)
-      SocketAuthority.emitter('episode_download_queue_cleared', libraryItemId)
+      if (libraryItem) {
+        SocketAuthority.libraryItemPayloadEmitter('episode_download_queue_cleared', libraryItemId, libraryItem)
+      } else {
+        SocketAuthority.emitter('episode_download_queue_cleared', libraryItemId)
+      }
     }
   }
 
@@ -82,7 +87,11 @@ class PodcastManager {
         return
       }
       this.downloadQueue.push(podcastEpisodeDownload)
-      SocketAuthority.emitter('episode_download_queued', podcastEpisodeDownload.toJSONForClient())
+      const queuedPayload = podcastEpisodeSync.withPodcastEventSequence(
+        podcastEpisodeDownload.toJSONForClient(),
+        podcastEpisodeDownload.libraryItemId
+      )
+      SocketAuthority.libraryItemPayloadEmitter('episode_download_queued', queuedPayload, podcastEpisodeDownload.libraryItem)
       return
     }
 
@@ -101,7 +110,11 @@ class PodcastManager {
     }
     const task = TaskManager.createAndAddTask('download-podcast-episode', taskTitleString, taskDescriptionString, false, taskData)
 
-    SocketAuthority.emitter('episode_download_started', podcastEpisodeDownload.toJSONForClient())
+    const startedPayload = podcastEpisodeSync.withPodcastEventSequence(
+      podcastEpisodeDownload.toJSONForClient(),
+      podcastEpisodeDownload.libraryItemId
+    )
+    SocketAuthority.libraryItemPayloadEmitter('episode_download_started', startedPayload, podcastEpisodeDownload.libraryItem)
     this.currentDownload = podcastEpisodeDownload
 
     // If this file already exists then append a uuid to the filename
@@ -174,7 +187,11 @@ class PodcastManager {
 
     TaskManager.taskFinished(task)
 
-    SocketAuthority.emitter('episode_download_finished', this.currentDownload.toJSONForClient())
+    const finishedPayload = podcastEpisodeSync.withPodcastEventSequence(
+      this.currentDownload.toJSONForClient(),
+      this.currentDownload.libraryItemId
+    )
+    SocketAuthority.libraryItemPayloadEmitter('episode_download_finished', finishedPayload, this.currentDownload.libraryItem)
 
     Watcher.removeIgnoreDir(this.currentDownload.libraryItem.path)
 
@@ -219,6 +236,9 @@ class PodcastManager {
 
     libraryItem.media.podcastEpisodes.push(podcastEpisode)
 
+    const removedEpisodeIds = []
+    const removedLibraryFileInos = []
+
     if (this.currentDownload.isAutoDownload) {
       // Check setting maxEpisodesToKeep and remove episode if necessary
       const numEpisodesWithPubDate = libraryItem.media.podcastEpisodes.filter((ep) => !!ep.publishedAt).length
@@ -226,6 +246,8 @@ class PodcastManager {
         Logger.info(`[PodcastManager] # of episodes (${numEpisodesWithPubDate}) exceeds max episodes to keep (${libraryItem.media.maxEpisodesToKeep})`)
         const episodeToRemove = await this.getRemoveOldestEpisode(libraryItem, podcastEpisode.id)
         if (episodeToRemove) {
+          removedEpisodeIds.push(episodeToRemove.id)
+          if (episodeToRemove.audioFile?.ino) removedLibraryFileInos.push(episodeToRemove.audioFile.ino)
           // Remove episode from playlists
           await Database.playlistModel.removeMediaItemsFromPlaylists([episodeToRemove.id])
           // Remove media progress for this episode
@@ -250,10 +272,15 @@ class PodcastManager {
       await libraryItem.media.save()
     }
 
-    SocketAuthority.libraryItemEmitter('item_updated', libraryItem)
-    const podcastEpisodeExpanded = podcastEpisode.toOldJSONExpanded(libraryItem.id)
-    podcastEpisodeExpanded.libraryItem = libraryItem.toOldJSONExpanded()
-    SocketAuthority.emitter('episode_added', podcastEpisodeExpanded)
+    // Send only the committed episode delta plus a compact item revision. The
+    // previous full item_updated and nested full libraryItem duplicated all
+    // existing episodes on every completion and grew with catalog size.
+    const episodeAddedPayload = podcastEpisodeSync.buildPodcastEpisodeAddedPayload(libraryItem, podcastEpisode, {
+      libraryFile: libraryFile.toJSON(),
+      removedEpisodeIds,
+      removedLibraryFileInos
+    })
+    SocketAuthority.libraryItemPayloadEmitter('episode_added', episodeAddedPayload, libraryItem)
 
     if (this.currentDownload.isAutoDownload) {
       // Notifications only for auto downloaded episodes

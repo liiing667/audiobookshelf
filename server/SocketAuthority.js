@@ -102,9 +102,23 @@ class SocketAuthority {
    * @param {import('./models/LibraryItem')} libraryItem
    */
   libraryItemEmitter(evt, libraryItem) {
+    this.libraryItemPayloadEmitter(evt, libraryItem.toOldJSONExpanded(), libraryItem)
+  }
+
+  /**
+   * Emits an already serialized library-owned payload only to authorized clients.
+   * Unlike libraryItemEmitter(), this does not force a full LibraryItem serialization,
+   * which allows compact incremental podcast updates.
+   *
+   * @param {string} evt
+   * @param {any} data
+   * @param {import('./models/LibraryItem')} libraryItem
+   */
+  libraryItemPayloadEmitter(evt, data, libraryItem) {
     for (const socketId in this.clients) {
-      if (this.clients[socketId].user?.checkCanAccessLibraryItem(libraryItem)) {
-        this.clients[socketId].socket.emit(evt, libraryItem.toOldJSONExpanded())
+      const client = this.clients[socketId]
+      if (client.user?.checkCanAccessLibraryItem(libraryItem)) {
+        client.socket.emit(evt, data)
       }
     }
   }

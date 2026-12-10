@@ -147,6 +147,8 @@
 </template>
 
 <script>
+import { mergePodcastEpisodeEvent } from '@/utils/podcastSync'
+
 export default {
   async asyncData({ store, params, app, redirect, route }) {
     if (!store.state.user.user) {
@@ -599,6 +601,19 @@ export default {
         this.$nextTick(this.checkDescriptionClamped)
       }
     },
+    episodeAdded(episodeEvent) {
+      const mergedLibraryItem = mergePodcastEpisodeEvent(this.libraryItem, episodeEvent)
+      if (!mergedLibraryItem || mergedLibraryItem === this.libraryItem) return
+
+      this.libraryItem = mergedLibraryItem
+      if (this.$store.state.selectedLibraryItem?.id === mergedLibraryItem.id) {
+        this.$store.commit('setSelectedLibraryItem', mergedLibraryItem)
+      }
+      // Keep episode/edit modals and other page-local consumers on the merged
+      // full item, matching the previous item_updated event-bus contract.
+      this.$eventBus.$emit(`${mergedLibraryItem.id}_updated`, mergedLibraryItem)
+      this.$nextTick(this.checkDescriptionClamped)
+    },
     clearProgressClick() {
       if (!this.userMediaProgress) return
 
@@ -791,6 +806,7 @@ export default {
     this.$root.socket.on('rss_feed_closed', this.rssFeedClosed)
     this.$root.socket.on('share_open', this.shareOpen)
     this.$root.socket.on('share_closed', this.shareClosed)
+    this.$root.socket.on('episode_added', this.episodeAdded)
     this.$root.socket.on('episode_download_queued', this.episodeDownloadQueued)
     this.$root.socket.on('episode_download_started', this.episodeDownloadStarted)
     this.$root.socket.on('episode_download_finished', this.episodeDownloadFinished)
@@ -803,6 +819,7 @@ export default {
     this.$root.socket.off('rss_feed_closed', this.rssFeedClosed)
     this.$root.socket.off('share_open', this.shareOpen)
     this.$root.socket.off('share_closed', this.shareClosed)
+    this.$root.socket.off('episode_added', this.episodeAdded)
     this.$root.socket.off('episode_download_queued', this.episodeDownloadQueued)
     this.$root.socket.off('episode_download_started', this.episodeDownloadStarted)
     this.$root.socket.off('episode_download_finished', this.episodeDownloadFinished)
